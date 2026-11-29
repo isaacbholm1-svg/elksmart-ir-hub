@@ -1,4 +1,6 @@
 import Foundation
+import ImageIO
+import ModelIO
 import SceneKit
 import simd
 
@@ -80,7 +82,7 @@ enum MeshExporter {
         var usdzOK = false
         if includeUSDZ {
             progress("Packing USDZ")
-            usdzOK = Self.writeUSDZ(fromOBJ: objFolder.appendingPathComponent("model.obj"), to: folder.appendingPathComponent("model.usdz"))
+            usdzOK = Self.writeUSDZ(mesh, objURL: objFolder.appendingPathComponent("model.obj"), to: folder.appendingPathComponent("model.usdz")) != nil
             if usdzOK {
                 items.append(ExportItem(label: "USDZ (iPhone, Mac, AR Quick Look)", path: "model.usdz", icon: "arkit"))
             }
@@ -145,16 +147,93 @@ enum MeshExporter {
         return clean.isEmpty ? "material_\(i)" : clean
     }
 
-    // MARK: USDZ (via SceneKit, which reads the OBJ with the right conventions)
+    // MARK: USDZ
 
-    static func writeUSDZ(fromOBJ obj: URL, to url: URL) -> Bool {
-        guard let scene = try? SCNScene(url: obj, options: nil) else { return false }
-        scene.rootNode.enumerateHierarchy { node, _ in
-            node.geometry?.materials.forEach { $0.isDoubleSided = true }
+    enum USDZMethod: String, CaseIterable {
+        /// SceneKit scene built directly from the mesh, textures as CGImages.
+        case sceneKitMesh
+        /// Same, with V flipped (in case SceneKit's texture origin is bottom-left).
+        case sceneKitMeshFlipped
+        /// ModelIO reading the OBJ, then exporting USDZ.
+        case modelIO
+        /// SceneKit reading the OBJ, then exporting USDZ.
+        case sceneKitOBJ
+    }
+
+    /// The method proven on CI to keep textures and colours correct (see scanner/Tests).
+    static var preferredUSDZ: [USDZMethod] = [.sceneKitMesh, .modelIO, .sceneKitOBJ]
+
+    /// Writes a textured USDZ, trying methods in order until one keeps its textures.
+    @discardableResult
+    static func writeUSDZ(_ m: TexturedMesh, objURL: URL, to url: URL, methods: [USDZMethod] = preferredUSDZ) -> USDZMethod? {
+        let wantsTexture = m.materials.contains { $0.texture != nil }
+        for method in methods {
+            try? FileManager.default.removeItem(at: url)
+            guard writeUSDZ(m, objURL: objURL, to: url, method: method) else { continue }
+            if !wantsTexture || usdzHasTextures(url) { return method }
         }
-        try? FileManager.default.removeItem(at: url)
-        return scene.write(to: url, options: nil, delegate: nil, progressHandler: nil)
-            && FileManager.default.fileExists(atPath: url.path)
+        return nil
+    }
+
+    static func writeUSDZ(_ m: TexturedMesh, objURL: URL, to url: URL, method: USDZMethod) -> Bool {
+        switch method {
+        case .sceneKitMesh, .sceneKitMeshFlipped:
+            let scene = SCNScene()
+            scene.rootNode.addChildNode(SCNNode(geometry: sceneKitGeometry(m, flipV: method == .sceneKitMeshFlipped)))
+            return scene.write(to: url, options: nil, delegate: nil, progressHandler: nil) && FileManager.default.fileExists(atPath: url.path)
+        case .modelIO:
+            guard MDLAsset.canExportFileExtension("usdz") else { return false }
+            let asset = MDLAsset(url: objURL)
+            asset.loadTextures()
+            return (try? asset.export(to: url)) != nil && FileManager.default.fileExists(atPath: url.path)
+        case .sceneKitOBJ:
+            guard let scene = try? SCNScene(url: objURL, options: nil) else { return false }
+            scene.rootNode.enumerateHierarchy { node, _ in
+                node.geometry?.materials.forEach { $0.isDoubleSided = true }
+            }
+            return scene.write(to: url, options: nil, delegate: nil, progressHandler: nil) && FileManager.default.fileExists(atPath: url.path)
+        }
+    }
+
+    /// True if the USDZ (a zip) contains image files.
+    static func usdzHasTextures(_ url: URL) -> Bool {
+        guard let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { return false }
+        for ext in [".png", ".jpg", ".jpeg", ".exr"] {
+            if data.range(of: Data(ext.utf8)) != nil { return true }
+        }
+        return false
+    }
+
+    static func sceneKitGeometry(_ m: TexturedMesh, flipV: Bool) -> SCNGeometry {
+        var sources = [SCNGeometrySource(vertices: m.positions.map { SCNVector3($0.x, $0.y, $0.z) })]
+        if m.normals.count == m.positions.count {
+            sources.append(SCNGeometrySource(normals: m.normals.map { SCNVector3($0.x, $0.y, $0.z) }))
+        }
+        if m.uvs.count == m.positions.count {
+            sources.append(SCNGeometrySource(textureCoordinates: m.uvs.map { CGPoint(x: CGFloat($0.x), y: CGFloat(flipV ? 1 - $0.y : $0.y)) }))
+        }
+        var elements: [SCNGeometryElement] = []
+        var materials: [SCNMaterial] = []
+        for part in m.parts where !part.indices.isEmpty {
+            elements.append(SCNGeometryElement(indices: part.indices, primitiveType: .triangles))
+            let mat = m.materials[part.material]
+            let material = SCNMaterial()
+            material.name = mat.name
+            material.isDoubleSided = true
+            material.lightingModel = .physicallyBased
+            material.roughness.contents = 1.0
+            material.metalness.contents = 0.0
+            if let data = mat.texture, let src = CGImageSourceCreateWithData(data as CFData, nil),
+               let image = CGImageSourceCreateImageAtIndex(src, 0, nil) {
+                material.diffuse.contents = image
+            } else {
+                material.diffuse.contents = CGColor(red: CGFloat(mat.color.x), green: CGFloat(mat.color.y), blue: CGFloat(mat.color.z), alpha: 1)
+            }
+            materials.append(material)
+        }
+        let geometry = SCNGeometry(sources: sources, elements: elements)
+        geometry.materials = materials
+        return geometry
     }
 
     // MARK: GLB (binary glTF 2.0)

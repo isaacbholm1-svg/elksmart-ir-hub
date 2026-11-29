@@ -2,7 +2,7 @@ import CoreGraphics
 import Foundation
 import simd
 
-struct MeshProcessingOptions: Codable, Equatable {
+struct MeshProcessingOptions: Codable, Hashable {
     enum TextureQuality: String, Codable, CaseIterable, Identifiable {
         case standard, high, maximum
         var id: String { rawValue }
@@ -252,7 +252,7 @@ enum MeshProcessor {
 
         // 5a. Coloured point cloud + splat / NeRF dataset.
         progress("Building point cloud", 0.78)
-        let cloud = PointAccumulator(voxel: 0.006)
+        let cloud = PointAccumulator(voxel: 0.008)
         for (k, kf) in keyframes.enumerated() {
             guard let thumb = thumbs[k] else { continue }
             let cam = kf.imageCamera, dcam = kf.depthCamera, depth = kf.depth
@@ -276,7 +276,7 @@ enum MeshProcessor {
                 y += 2
             }
         }
-        let points = cloud.points(minHits: keyframes.count > 20 ? 2 : 1)
+        let points = cloud.points(minHits: 1)
         try PointCloudFile.write(positions: points.positions, colors: points.colors, to: dataset.appendingPathComponent("points3D.ply"))
         let frames = keyframes.map { CameraFrame(file: $0.file, transform: $0.transform, intrinsics: $0.intrinsics, width: $0.width, height: $0.height) }
         try DatasetWriter.writeTransforms(frames: frames, plyFile: "points3D.ply", to: dataset.appendingPathComponent("transforms.json"))

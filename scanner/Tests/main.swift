@@ -182,9 +182,12 @@ check(result.model == "model.usdz", "main model is USDZ")
 
 // MARK: Colour accuracy of exported models
 
-func colourError(_ url: URL, label: String) {
-    guard let m = try? ModelConverter.load(url) else { check(false, "\(label): loads"); return }
-    check(true, "\(label): loads (\(m.triangleCount) triangles, \(m.materials.count) materials)")
+func colourError(_ url: URL, label: String, required: Bool = true) {
+    func report(_ ok: Bool, _ message: String) {
+        if required { check(ok, message) } else { print((ok ? "info  ok    " : "info  no    ") + message) }
+    }
+    guard let m = try? ModelConverter.load(url) else { report(false, "\(label): loads"); return }
+    report(true, "\(label): loads (\(m.triangleCount) triangles, \(m.materials.count) materials)")
     var textures: [Int: RGBImage] = [:]
     for (i, mat) in m.materials.enumerated() {
         if let data = mat.texture, let src = CGImageSourceCreateWithData(data as CFData, nil),
@@ -219,15 +222,25 @@ func colourError(_ url: URL, label: String) {
         }
     }
     errors.sort()
-    guard !errors.isEmpty else { check(false, "\(label): has textured triangles"); return }
+    guard !errors.isEmpty else { report(false, "\(label): has textured triangles"); return }
     let median = errors[errors.count / 2], p90 = errors[errors.count * 9 / 10]
     print(String(format: "  %@: %d checked, median error %.3f, 90th pct %.3f, untextured %d", label, errors.count, median, p90, untextured))
-    check(median < 0.08, "\(label): median colour error < 0.08")
-    check(p90 < 0.2, "\(label): 90% of triangles within 0.2")
+    report(median < 0.08, "\(label): median colour error < 0.08")
+    report(p90 < 0.2, "\(label): 90% of triangles within 0.2")
 }
 
 print("ModelIO returns top-left UVs: \(ModelConverter.modelIOReturnsTopLeftUV)")
 colourError(out.appendingPathComponent("model_obj/model.obj"), label: "OBJ")
+// Every USDZ writing method, so CI shows which ones keep textures and colours right.
+if let objMesh = try? ModelConverter.load(out.appendingPathComponent("model_obj/model.obj")) {
+    for method in MeshExporter.USDZMethod.allCases {
+        let url = out.appendingPathComponent("variant_\(method.rawValue).usdz")
+        let ok = MeshExporter.writeUSDZ(objMesh, objURL: out.appendingPathComponent("model_obj/model.obj"), to: url, method: method)
+        print("USDZ via \(method.rawValue): written=\(ok) textures=\(ok && MeshExporter.usdzHasTextures(url))")
+        if ok { colourError(url, label: "USDZ[\(method.rawValue)]", required: false) }
+    }
+}
+check(MeshExporter.usdzHasTextures(out.appendingPathComponent("model.usdz")), "model.usdz contains textures")
 colourError(out.appendingPathComponent("model.usdz"), label: "USDZ")
 
 // Floater removed, all walls kept.

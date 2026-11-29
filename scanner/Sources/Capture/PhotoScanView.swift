@@ -3,7 +3,7 @@ import RealityKit
 import SwiftUI
 
 /// Takes pose-tracked photos (auto or manual) and writes a ready-to-train dataset:
-/// images + transforms.json (nerfstudio format) + points3D.ply from LiDAR.
+/// images/ + transforms.json (nerfstudio) + sparse/0 (COLMAP) + points3D.ply from LiDAR.
 final class PhotoCapture: NSObject, ObservableObject, ARSessionDelegate {
     let arView = ARView(frame: .zero, cameraMode: .ar, automaticallyConfigureSession: false)
 
@@ -13,6 +13,9 @@ final class PhotoCapture: NSObject, ObservableObject, ARSessionDelegate {
     @Published var flash = false
     @Published var resolution = ""
     @Published var hasDepth = false
+    @Published var centerDistance: Float?
+    @Published var elapsed: TimeInterval = 0
+    @Published var skippedBlurry = 0
 
     private(set) var frames: [CameraFrame] = []
     let points = PointAccumulator(voxel: 0.01)
@@ -27,6 +30,8 @@ final class PhotoCapture: NSObject, ObservableObject, ARSessionDelegate {
     private var prevPose: simd_float4x4?
     private var prevTime: TimeInterval = 0
     private var lastStats: TimeInterval = 0
+    private var startTime: TimeInterval?
+    private var sharpAverage: Float = 0
 
     static var supportsHighRes: Bool { MeshCapture.supportsHighRes }
 
@@ -38,7 +43,7 @@ final class PhotoCapture: NSObject, ObservableObject, ARSessionDelegate {
 
     func start(folder: URL, highRes: Bool) {
         self.folder = folder
-        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(at: folder.appendingPathComponent("images"), withIntermediateDirectories: true)
         let config = ARWorldTrackingConfiguration()
         if ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth) {
             config.frameSemantics.insert(.sceneDepth)
@@ -75,6 +80,7 @@ final class PhotoCapture: NSObject, ObservableObject, ARSessionDelegate {
     func session(_ session: ARSession, didUpdate frame: ARFrame) {
         let now = frame.timestamp
         let pose = frame.camera.transform
+        if startTime == nil, case .normal = frame.camera.trackingState { startTime = now }
         var linear: Float = 0, angular: Float = 0
         if let prev = prevPose, now > prevTime {
             let dt = Float(now - prevTime)
@@ -87,6 +93,8 @@ final class PhotoCapture: NSObject, ObservableObject, ARSessionDelegate {
         let tracking = trackingMessage(frame.camera.trackingState)
         if now - lastStats > 0.4 {
             lastStats = now
+            if let start = startTime { elapsed = now - start }
+            if let depth = frame.sceneDepth { centerDistance = DepthSnapshot.centerDistance(depth) }
             if !tracking.isEmpty {
                 message = tracking
             } else if linear > 0.4 || angular > 0.6 {
@@ -98,8 +106,10 @@ final class PhotoCapture: NSObject, ObservableObject, ARSessionDelegate {
 
         guard accepting, !pending, case .normal = frame.camera.trackingState else { return }
         var take = false
+        var manual = false
         if shutter {
             take = true
+            manual = true
             shutter = false
         } else if auto, now - lastTime > 0.35, linear < 0.35, angular < 0.5 {
             if let last = lastPose {
@@ -109,14 +119,19 @@ final class PhotoCapture: NSObject, ObservableObject, ARSessionDelegate {
             }
         }
         guard take else { return }
+        let sharp = YCbCrImage.with(frame.capturedImage) { $0.sharpness() } ?? 0
+        if !manual && sharpAverage > 0 && sharp < sharpAverage * 0.55 {
+            skippedBlurry += 1
+            return
+        }
+        sharpAverage = sharpAverage == 0 ? sharp : sharpAverage * 0.9 + sharp * 0.1
         lastPose = pose
         lastTime = now
         capture(frame)
     }
 
     private func capture(_ frame: ARFrame) {
-        let index = frames.count
-        let name = String(format: "frame_%05d.jpg", index)
+        let name = String(format: "images/frame_%05d.jpg", frames.count)
         let url = folder.appendingPathComponent(name)
 
         // LiDAR points for this view, coloured from the same frame.
@@ -138,12 +153,11 @@ final class PhotoCapture: NSObject, ObservableObject, ARSessionDelegate {
                         if depth.confidence[i] >= 2, d > 0.1, d < 5 {
                             let pc = dcam.unprojectToCamera(px: Float(x) + 0.5, py: Float(y) + 0.5, depth: d)
                             let world = (cam.transform * pc).xyz
-                            let color = image.rgb(x: Int((Float(x) + 0.5) * sx), y: Int((Float(y) + 0.5) * sy))
-                            points.add(world, color: color)
+                            points.add(world, color: image.rgb(x: Int((Float(x) + 0.5) * sx), y: Int((Float(y) + 0.5) * sy)))
                         }
-                        x += 3
+                        x += 2
                     }
-                    y += 3
+                    y += 2
                 }
             }
         }
@@ -154,6 +168,7 @@ final class PhotoCapture: NSObject, ObservableObject, ARSessionDelegate {
             count = frames.count
             resolution = "\(w)×\(h)"
             flash = true
+            Haptics.tick()
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { self.flash = false }
         }
 
@@ -187,10 +202,12 @@ struct PhotoScanView: View {
 
     @StateObject private var capture = PhotoCapture()
     @State private var stage = Stage.setup
-    @State private var highRes = PhotoCapture.supportsHighRes
+    @AppStorage("photos.highRes") private var highRes = true
     @State private var scan: ScanRecord?
 
     enum Stage { case setup, scanning, saving }
+
+    private let goal = 150
 
     var body: some View {
         ZStack {
@@ -200,24 +217,32 @@ struct PhotoScanView: View {
             case .scanning, .saving:
                 ARViewContainer(arView: capture.arView).ignoresSafeArea()
                 if capture.flash { Color.white.opacity(0.35).ignoresSafeArea().allowsHitTesting(false) }
-                if stage == .scanning { hud }
-                if stage == .saving { ProcessingOverlay(title: "Saving dataset", detail: "Writing photos, poses and point cloud…", progress: nil) }
+                if stage == .scanning {
+                    DistanceReticle(distance: capture.centerDistance, good: 0.2...6)
+                    hud
+                }
+                if stage == .saving { ProcessingOverlay(title: "Saving dataset", detail: "Writing photos, poses, COLMAP files and point cloud…", progress: nil) }
             }
         }
+        .onAppear { UIApplication.shared.isIdleTimerDisabled = true }
+        .onDisappear { UIApplication.shared.isIdleTimerDisabled = false }
     }
 
     private var setup: some View {
         NavigationStack {
             Form {
                 Section {
-                    Text("Captures sharp, overlapping photos with the exact camera position of each one, plus a LiDAR point cloud when available.")
-                    Text("Use it to train a Gaussian splat or NeRF (nerfstudio, Brush, gsplat, Postshot…) or for full-detail photogrammetry on a computer.")
-                        .foregroundStyle(.secondary)
+                    Label("Sharp, overlapping photos with the exact camera position of each one.", systemImage: "camera.viewfinder")
+                    Label("Plus a LiDAR point cloud on Pro iPhones.", systemImage: "circle.dotted")
+                    Label("Train a Gaussian splat or NeRF on a computer (Postshot, Brush, nerfstudio, gsplat, 3DGS) or build a full-detail photogrammetry model.", systemImage: "sparkles")
                 }
-                Section("Quality") {
+                .font(.subheadline)
+                Section {
                     Toggle("High-resolution stills", isOn: $highRes).disabled(!PhotoCapture.supportsHighRes)
-                    Text("For objects: circle them at 2–3 heights. For rooms: walk the edges, facing inward and outward. Aim for 100–300 photos.")
-                        .font(.footnote).foregroundStyle(.secondary)
+                } header: {
+                    Text("Quality")
+                } footer: {
+                    Text("Objects: circle them at 2–3 heights. Rooms: walk the edges facing inward, then the middle facing outward. Aim for 100–300 photos. Blurry auto-shots are skipped.")
                 }
                 Section {
                     Button {
@@ -226,9 +251,10 @@ struct PhotoScanView: View {
                         capture.start(folder: library.folderURL(s).appendingPathComponent("dataset"), highRes: highRes)
                         stage = .scanning
                     } label: {
-                        Label("Start", systemImage: "camera").frame(maxWidth: .infinity)
+                        Label("Start", systemImage: "camera").frame(maxWidth: .infinity).padding(.vertical, 6)
                     }
                     .buttonStyle(.borderedProminent)
+                    .listRowBackground(Color.clear)
                 }
             }
             .navigationTitle("Photo dataset")
@@ -238,19 +264,35 @@ struct PhotoScanView: View {
 
     private var hud: some View {
         CaptureChrome {
-            HStack {
+            HStack(alignment: .top) {
                 Button("Cancel") {
                     capture.cancel()
                     if let scan { library.delete(scan) }
                     done(false)
                 }
                 Spacer()
-                Text(capture.message).font(.subheadline).multilineTextAlignment(.trailing)
+                VStack(alignment: .trailing, spacing: 2) {
+                    Text(capture.message).font(.subheadline.weight(.medium)).multilineTextAlignment(.trailing)
+                    Text(formatDuration(capture.elapsed)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                }
             }
         } bottom: {
             VStack(spacing: 12) {
                 HStack {
-                    Label("\(capture.count) photos", systemImage: "photo.stack").monospacedDigit()
+                    ZStack {
+                        Circle().stroke(.white.opacity(0.25), lineWidth: 5)
+                        Circle().trim(from: 0, to: min(1, CGFloat(capture.count) / CGFloat(goal)))
+                            .stroke(Color.accentColor, style: StrokeStyle(lineWidth: 5, lineCap: .round))
+                            .rotationEffect(.degrees(-90))
+                        Text("\(capture.count)").font(.caption.monospacedDigit().bold())
+                    }
+                    .frame(width: 44, height: 44)
+                    VStack(alignment: .leading) {
+                        Text("\(capture.count) photos").font(.subheadline.monospacedDigit())
+                        if capture.skippedBlurry > 0 {
+                            Text("\(capture.skippedBlurry) blurry skipped").font(.caption2).foregroundStyle(.secondary)
+                        }
+                    }
                     Spacer()
                     Toggle("Auto", isOn: $capture.auto).fixedSize()
                 }
@@ -263,6 +305,7 @@ struct PhotoScanView: View {
                             .background(Circle().fill(.white.opacity(0.85)).padding(7))
                             .frame(width: 72, height: 72)
                     }
+                    .accessibilityLabel("Take photo")
                     Button("Finish") { finish() }
                         .buttonStyle(.borderedProminent)
                         .disabled(capture.count < 5)
@@ -281,27 +324,34 @@ struct PhotoScanView: View {
         Task {
             let frames = await cap.finish()
             let pointCount = await Task.detached { () -> Int in
-                let n = (try? cap.points.writePLY(to: dataset.appendingPathComponent("points3D.ply"))) ?? 0
-                try? DatasetWriter.writeTransforms(frames: frames, plyFile: n > 0 ? "points3D.ply" : nil,
+                let pts = cap.points.points(minHits: 1)
+                if !pts.positions.isEmpty {
+                    try? PointCloudFile.write(positions: pts.positions, colors: pts.colors, to: dataset.appendingPathComponent("points3D.ply"))
+                }
+                try? DatasetWriter.writeTransforms(frames: frames, plyFile: pts.positions.isEmpty ? nil : "points3D.ply",
                                                    to: dataset.appendingPathComponent("transforms.json"))
-                return n
+                try? DatasetWriter.writeColmap(frames: frames, points: pts.positions, colors: pts.colors, datasetFolder: dataset)
+                return pts.positions.count
             }.value
             s.status = "ready"
             s.model = pointCount > 0 ? "dataset/points3D.ply" : nil
             s.info = [
                 InfoItem(key: "Photos", value: "\(frames.count) at \(cap.resolution)"),
                 InfoItem(key: "LiDAR points", value: pointCount > 0 ? pointCount.formatted() : "none (no LiDAR)"),
-                InfoItem(key: "Format", value: "nerfstudio transforms.json (OpenGL camera axes, metres)"),
+                InfoItem(key: "Formats", value: "nerfstudio transforms.json + COLMAP sparse/0"),
                 InfoItem(key: "Storage", value: folderSize(folder)),
             ]
             s.exports = [
-                ExportItem(label: "Dataset: photos + poses + points (zip)", path: "dataset"),
-                ExportItem(label: "Camera poses (transforms.json)", path: "dataset/transforms.json"),
+                ExportItem(label: "Splat / NeRF dataset: photos + poses + COLMAP (zip)", path: "dataset", icon: "sparkles"),
+                ExportItem(label: "Photos only (zip)", path: "dataset/images", icon: "photo.on.rectangle"),
+                ExportItem(label: "Camera poses (transforms.json)", path: "dataset/transforms.json", icon: "camera.metering.matrix"),
             ]
             if pointCount > 0 {
-                s.exports.append(ExportItem(label: "LiDAR point cloud (PLY)", path: "dataset/points3D.ply"))
+                s.exports.append(ExportItem(label: "LiDAR point cloud (PLY)", path: "dataset/points3D.ply", icon: "circle.dotted"))
             }
+            s.thumbnail = Thumbnailer.make(for: s, folder: folder)
             library.save(s)
+            Haptics.success()
             done(true)
         }
     }

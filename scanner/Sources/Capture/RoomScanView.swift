@@ -124,9 +124,11 @@ struct RoomScanView: View {
             }
         }
         .onAppear {
+            UIApplication.shared.isIdleTimerDisabled = true
             model.onFinish = { rooms in save(rooms) }
             model.start()
         }
+        .onDisappear { UIApplication.shared.isIdleTimerDisabled = false }
         .alert("Room scan problem", isPresented: Binding(get: { errorText != nil }, set: { if !$0 { errorText = nil } })) {
             Button("OK") { done(false) }
         } message: {
@@ -150,7 +152,10 @@ struct RoomScanView: View {
                 scan.floorPlan = result.floorPlan
                 scan.info = result.info
                 scan.exports = result.exports
+                scan.info.append(InfoItem(key: "Storage", value: folderSize(folder)))
+                scan.thumbnail = Thumbnailer.make(for: scan, folder: folder)
                 library.save(scan)
+                Haptics.success()
                 done(true)
             } catch {
                 library.delete(scan)

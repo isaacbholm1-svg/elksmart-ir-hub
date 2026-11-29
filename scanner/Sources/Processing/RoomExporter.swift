@@ -17,6 +17,8 @@ private struct PlanInput {
     var openings: [CapturedRoom.Surface]
     var floors: [CapturedRoom.Surface]
     var objects: [CapturedRoom.Object]
+    /// Floors of each room, for per-room labels and areas.
+    var rooms: [[CapturedRoom.Surface]]
 }
 
 enum RoomExporter {
@@ -25,15 +27,14 @@ enum RoomExporter {
         let usdz = folder.appendingPathComponent("room.usdz")
         var exports: [ExportItem] = []
         var plan: PlanInput
-        var roomCount = rooms.count
 
         do {
             let builder = StructureBuilder(options: [.beautifyObjects])
             let structure = try await builder.capturedStructure(from: rooms)
             try structure.export(to: usdz)
             plan = PlanInput(walls: structure.walls, doors: structure.doors, windows: structure.windows,
-                             openings: structure.openings, floors: structure.floors, objects: structure.objects)
-            roomCount = structure.rooms.count
+                             openings: structure.openings, floors: structure.floors, objects: structure.objects,
+                             rooms: structure.rooms.map(\.floors))
             if let json = try? JSONEncoder().encode(structure) {
                 try? json.write(to: folder.appendingPathComponent("room.json"))
             }
@@ -42,45 +43,62 @@ enum RoomExporter {
             let room = rooms[0]
             try room.export(to: usdz)
             plan = PlanInput(walls: room.walls, doors: room.doors, windows: room.windows,
-                             openings: room.openings, floors: room.floors, objects: room.objects)
-            roomCount = 1
+                             openings: room.openings, floors: room.floors, objects: room.objects, rooms: [room.floors])
             if let json = try? JSONEncoder().encode(room) {
                 try? json.write(to: folder.appendingPathComponent("room.json"))
             }
         }
-        exports.append(ExportItem(label: "3D floor plan model (USDZ)", path: "room.usdz"))
+        exports.append(ExportItem(label: "USDZ 3D floor plan (iPhone, Mac, AR)", path: "room.usdz", icon: "arkit"))
 
         // Measurements.
         var floorArea: Float = 0
-        for floor in plan.floors {
-            floorArea += polygonArea(worldCorners(floor))
-        }
+        for floor in plan.floors { floorArea += polygonArea(worldCorners(floor)) }
+        let roomAreas = plan.rooms.map { floors in floors.reduce(Float(0)) { $0 + polygonArea(worldCorners($1)) } }
         let heights = plan.walls.map { $0.dimensions.y }.filter { $0 > 0.5 }
         let wallLength = plan.walls.reduce(Float(0)) { $0 + $1.dimensions.x }
+        let wallArea = plan.walls.reduce(Float(0)) { $0 + $1.dimensions.x * $1.dimensions.y }
         var objectCounts: [String: Int] = [:]
         for o in plan.objects { objectCounts[prettyName("\(o.category)"), default: 0] += 1 }
 
-        var info = [InfoItem(key: "Rooms", value: "\(roomCount)")]
-        if floorArea > 0 {
-            info.append(InfoItem(key: "Floor area", value: String(format: "%.1f m² (%.0f ft²)", floorArea, floorArea * 10.7639)))
+        var info = [InfoItem(key: "Rooms", value: "\(max(plan.rooms.count, 1))")]
+        if floorArea > 0 { info.append(InfoItem(key: "Floor area", value: Units.area(floorArea))) }
+        if plan.rooms.count > 1 {
+            for (i, a) in roomAreas.enumerated() where a > 0 {
+                info.append(InfoItem(key: "Room \(i + 1)", value: Units.area(a)))
+            }
         }
         if !heights.isEmpty {
-            info.append(InfoItem(key: "Ceiling height", value: formatMeters(heights.reduce(0, +) / Float(heights.count))))
+            info.append(InfoItem(key: "Ceiling height", value: Units.lengthBoth(heights.reduce(0, +) / Float(heights.count))))
         }
-        info.append(InfoItem(key: "Walls", value: "\(plan.walls.count) (\(String(format: "%.1f", wallLength)) m total)"))
+        info.append(InfoItem(key: "Walls", value: "\(plan.walls.count) · \(String(format: "%.1f", wallLength)) m long · \(Units.area(wallArea))"))
         info.append(InfoItem(key: "Doors / windows / openings", value: "\(plan.doors.count) / \(plan.windows.count) / \(plan.openings.count)"))
         if !objectCounts.isEmpty {
             info.append(InfoItem(key: "Furniture", value: objectCounts.sorted { $0.key < $1.key }.map { "\($0.key) ×\($0.value)" }.joined(separator: ", ")))
         }
 
+        // Floor plan as PNG and vector PDF.
+        let layout = Layout(plan)
+        let png = UIGraphicsImageRenderer(size: layout.size, format: {
+            let f = UIGraphicsImageRendererFormat()
+            f.scale = 1
+            return f
+        }()).image { ctx in draw(plan, layout: layout, area: floorArea, roomAreas: roomAreas, in: ctx.cgContext) }
         var floorPlan: String?
-        if let png = renderFloorPlan(plan, area: floorArea).pngData() {
-            try png.write(to: folder.appendingPathComponent("floorplan.png"))
+        if let data = png.pngData() {
+            try data.write(to: folder.appendingPathComponent("floorplan.png"))
             floorPlan = "floorplan.png"
-            exports.append(ExportItem(label: "Floor plan with measurements (PNG)", path: "floorplan.png"))
+            exports.append(ExportItem(label: "Floor plan image (PNG)", path: "floorplan.png", icon: "photo"))
         }
+        let pdf = UIGraphicsPDFRenderer(bounds: CGRect(origin: .zero, size: layout.size)).pdfData { ctx in
+            ctx.beginPage()
+            draw(plan, layout: layout, area: floorArea, roomAreas: roomAreas, in: ctx.cgContext)
+        }
+        try? pdf.write(to: folder.appendingPathComponent("floorplan.pdf"))
+        exports.append(ExportItem(label: "Floor plan, printable vector (PDF)", path: "floorplan.pdf", icon: "doc.richtext"))
+
+        exports += await ScanJobs.convertExports(usdz: usdz, folder: folder)
         if FileManager.default.fileExists(atPath: folder.appendingPathComponent("room.json").path) {
-            exports.append(ExportItem(label: "Room data: walls, doors, furniture (JSON)", path: "room.json"))
+            exports.append(ExportItem(label: "Room data: walls, doors, furniture (JSON)", path: "room.json", icon: "curlybraces"))
         }
         return RoomExportResult(model: "room.usdz", floorPlan: floorPlan, info: info, exports: exports)
     }
@@ -104,6 +122,11 @@ enum RoomExporter {
         return abs(a) / 2
     }
 
+    private static func centroid(_ p: [SIMD2<Float>]) -> SIMD2<Float> {
+        guard !p.isEmpty else { return .zero }
+        return p.reduce(SIMD2<Float>.zero, +) / Float(p.count)
+    }
+
     /// The two ends of a wall / door / window seen from above (x, z).
     private static func segment(_ s: CapturedRoom.Surface) -> (SIMD2<Float>, SIMD2<Float>) {
         let c = s.transform.position
@@ -122,116 +145,152 @@ enum RoomExporter {
 
     // MARK: Drawing
 
-    private static func renderFloorPlan(_ plan: PlanInput, area: Float) -> UIImage {
-        var pts: [SIMD2<Float>] = []
-        for w in plan.walls { let (a, b) = segment(w); pts += [a, b] }
-        for f in plan.floors { pts += worldCorners(f) }
-        for o in plan.objects { pts += footprint(o) }
-        if pts.isEmpty { pts = [SIMD2(0, 0), SIMD2(1, 1)] }
-        let lo = pts.reduce(SIMD2<Float>(repeating: .greatestFiniteMagnitude)) { simd_min($0, $1) }
-        let hi = pts.reduce(SIMD2<Float>(repeating: -.greatestFiniteMagnitude)) { simd_max($0, $1) }
-        let span = simd_max(hi - lo, SIMD2(repeating: 0.5))
+    private struct Layout {
+        let lo: SIMD2<Float>
+        let scale: CGFloat
+        let size: CGSize
+        let margin: CGFloat = 150
+        let header: CGFloat = 90
 
-        let margin: CGFloat = 140
-        let maxSide: CGFloat = 2200
-        let scale = min((maxSide - 2 * margin) / CGFloat(span.x), (maxSide - 2 * margin) / CGFloat(span.y))
-        let size = CGSize(width: CGFloat(span.x) * scale + 2 * margin, height: CGFloat(span.y) * scale + 2 * margin + 80)
-        func map(_ p: SIMD2<Float>) -> CGPoint {
-            CGPoint(x: CGFloat(p.x - lo.x) * scale + margin, y: CGFloat(p.y - lo.y) * scale + margin + 80)
+        init(_ plan: PlanInput) {
+            var pts: [SIMD2<Float>] = []
+            for w in plan.walls { let (a, b) = RoomExporter.segment(w); pts += [a, b] }
+            for f in plan.floors { pts += RoomExporter.worldCorners(f) }
+            for o in plan.objects { pts += RoomExporter.footprint(o) }
+            if pts.isEmpty { pts = [SIMD2(0, 0), SIMD2(1, 1)] }
+            let lo = pts.reduce(SIMD2<Float>(repeating: .greatestFiniteMagnitude)) { simd_min($0, $1) }
+            let hi = pts.reduce(SIMD2<Float>(repeating: -.greatestFiniteMagnitude)) { simd_max($0, $1) }
+            let span = simd_max(hi - lo, SIMD2(repeating: 0.5))
+            let maxSide: CGFloat = 2400
+            let scale = min((maxSide - 300) / CGFloat(span.x), (maxSide - 300) / CGFloat(span.y))
+            self.lo = lo
+            self.scale = scale
+            size = CGSize(width: CGFloat(span.x) * scale + 300, height: CGFloat(span.y) * scale + 300 + 90)
         }
 
-        let format = UIGraphicsImageRendererFormat()
-        format.scale = 1
-        return UIGraphicsImageRenderer(size: size, format: format).image { ctx in
-            let cg = ctx.cgContext
-            UIColor.white.setFill()
-            cg.fill(CGRect(origin: .zero, size: size))
+        func map(_ p: SIMD2<Float>) -> CGPoint {
+            CGPoint(x: CGFloat(p.x - lo.x) * scale + margin, y: CGFloat(p.y - lo.y) * scale + margin + header)
+        }
+    }
 
-            // Floors.
+    /// Draws in UIKit coordinates (origin top-left); used for both PNG and PDF.
+    private static func draw(_ plan: PlanInput, layout: Layout, area: Float, roomAreas: [Float], in cg: CGContext) {
+        let size = layout.size
+        UIGraphicsPushContext(cg)
+        defer { UIGraphicsPopContext() }
+        UIColor.white.setFill()
+        cg.fill(CGRect(origin: .zero, size: size))
+
+        func polygon(_ pts: [CGPoint]) -> UIBezierPath {
+            let path = UIBezierPath()
+            guard let first = pts.first else { return path }
+            path.move(to: first)
+            pts.dropFirst().forEach { path.addLine(to: $0) }
+            path.close()
+            return path
+        }
+
+        // Floors, one tint per room.
+        let tints: [UIColor] = [
+            UIColor(red: 0.93, green: 0.95, blue: 1.0, alpha: 1), UIColor(red: 0.95, green: 1.0, blue: 0.94, alpha: 1),
+            UIColor(red: 1.0, green: 0.96, blue: 0.92, alpha: 1), UIColor(red: 0.98, green: 0.94, blue: 1.0, alpha: 1),
+        ]
+        if plan.rooms.isEmpty || plan.rooms.allSatisfy({ $0.isEmpty }) {
             UIColor(white: 0.94, alpha: 1).setFill()
-            for f in plan.floors {
-                let c = worldCorners(f).map(map)
-                guard c.count >= 3 else { continue }
-                let path = UIBezierPath()
-                path.move(to: c[0])
-                c.dropFirst().forEach { path.addLine(to: $0) }
-                path.close()
-                path.fill()
+            for f in plan.floors { polygon(worldCorners(f).map(layout.map)).fill() }
+        } else {
+            for (i, floors) in plan.rooms.enumerated() {
+                tints[i % tints.count].setFill()
+                for f in floors { polygon(worldCorners(f).map(layout.map)).fill() }
             }
+        }
 
-            // Furniture.
-            let labelFont = UIFont.systemFont(ofSize: 22, weight: .medium)
-            for o in plan.objects {
-                let c = footprint(o).map(map)
-                let path = UIBezierPath()
-                path.move(to: c[0])
-                c.dropFirst().forEach { path.addLine(to: $0) }
-                path.close()
-                UIColor(red: 0.85, green: 0.9, blue: 1, alpha: 1).setFill()
-                path.fill()
-                UIColor(red: 0.45, green: 0.55, blue: 0.8, alpha: 1).setStroke()
-                path.lineWidth = 2
-                path.stroke()
-                let center = map(SIMD2(o.transform.position.x, o.transform.position.z))
-                drawText(prettyName("\(o.category)"), at: center, font: labelFont, color: UIColor(red: 0.25, green: 0.3, blue: 0.5, alpha: 1))
-            }
+        // Furniture.
+        let labelFont = UIFont.systemFont(ofSize: 22, weight: .medium)
+        for o in plan.objects {
+            let path = polygon(footprint(o).map(layout.map))
+            UIColor(red: 0.86, green: 0.9, blue: 0.98, alpha: 1).setFill()
+            path.fill()
+            UIColor(red: 0.45, green: 0.55, blue: 0.8, alpha: 1).setStroke()
+            path.lineWidth = 2
+            path.stroke()
+            let center = layout.map(SIMD2(o.transform.position.x, o.transform.position.z))
+            drawText(prettyName("\(o.category)"), at: center, font: labelFont, color: UIColor(red: 0.25, green: 0.3, blue: 0.5, alpha: 1))
+        }
 
-            // Walls.
-            cg.setLineCap(.square)
-            for w in plan.walls {
-                let (a, b) = segment(w)
-                strokeLine(cg, map(a), map(b), width: 10, color: .black)
-            }
-            // Openings, windows, doors on top of the walls.
-            for o in plan.openings {
-                let (a, b) = segment(o)
-                strokeLine(cg, map(a), map(b), width: 12, color: .white)
-                cg.setLineDash(phase: 0, lengths: [10, 8])
-                strokeLine(cg, map(a), map(b), width: 2, color: .gray)
-                cg.setLineDash(phase: 0, lengths: [])
-            }
-            for wnd in plan.windows {
-                let (a, b) = segment(wnd)
-                strokeLine(cg, map(a), map(b), width: 12, color: .white)
-                strokeLine(cg, map(a), map(b), width: 5, color: UIColor(red: 0.2, green: 0.6, blue: 0.95, alpha: 1))
-            }
-            for d in plan.doors {
-                let (a, b) = segment(d)
-                strokeLine(cg, map(a), map(b), width: 12, color: .white)
-                strokeLine(cg, map(a), map(b), width: 5, color: UIColor(red: 0.95, green: 0.55, blue: 0.15, alpha: 1))
-                // Door swing arc.
-                let pa = map(a), pb = map(b)
-                let radius = hypot(pb.x - pa.x, pb.y - pa.y)
-                let start = atan2(pb.y - pa.y, pb.x - pa.x)
-                let arc = UIBezierPath(arcCenter: pa, radius: radius, startAngle: start, endAngle: start - .pi / 2, clockwise: false)
-                UIColor(red: 0.95, green: 0.55, blue: 0.15, alpha: 0.6).setStroke()
-                arc.lineWidth = 2
-                arc.stroke()
-            }
+        // Walls, then openings / windows / doors cut into them.
+        cg.setLineCap(.square)
+        for w in plan.walls {
+            let (a, b) = segment(w)
+            strokeLine(cg, layout.map(a), layout.map(b), width: 10, color: UIColor(white: 0.12, alpha: 1))
+        }
+        for o in plan.openings {
+            let (a, b) = segment(o)
+            strokeLine(cg, layout.map(a), layout.map(b), width: 12, color: .white)
+            cg.setLineDash(phase: 0, lengths: [10, 8])
+            strokeLine(cg, layout.map(a), layout.map(b), width: 2, color: .gray)
+            cg.setLineDash(phase: 0, lengths: [])
+        }
+        let windowColor = UIColor(red: 0.2, green: 0.6, blue: 0.95, alpha: 1)
+        for wnd in plan.windows {
+            let (a, b) = segment(wnd)
+            strokeLine(cg, layout.map(a), layout.map(b), width: 12, color: .white)
+            strokeLine(cg, layout.map(a), layout.map(b), width: 4, color: windowColor)
+        }
+        let doorColor = UIColor(red: 0.95, green: 0.55, blue: 0.15, alpha: 1)
+        for d in plan.doors {
+            let (a, b) = segment(d)
+            let pa = layout.map(a), pb = layout.map(b)
+            strokeLine(cg, pa, pb, width: 12, color: .white)
+            strokeLine(cg, pa, pb, width: 4, color: doorColor)
+            let radius = hypot(pb.x - pa.x, pb.y - pa.y)
+            let start = atan2(pb.y - pa.y, pb.x - pa.x)
+            let arc = UIBezierPath(arcCenter: pa, radius: radius, startAngle: start, endAngle: start - .pi / 2, clockwise: false)
+            doorColor.withAlphaComponent(0.6).setStroke()
+            arc.lineWidth = 2
+            arc.stroke()
+        }
 
-            // Wall lengths.
-            let dimFont = UIFont.monospacedDigitSystemFont(ofSize: 24, weight: .semibold)
-            for w in plan.walls where w.dimensions.x >= 0.4 {
-                let (a, b) = segment(w)
-                let pa = map(a), pb = map(b)
-                let mid = CGPoint(x: (pa.x + pb.x) / 2, y: (pa.y + pb.y) / 2)
-                let len = hypot(pb.x - pa.x, pb.y - pa.y)
-                let normal = CGPoint(x: -(pb.y - pa.y) / len, y: (pb.x - pa.x) / len)
-                let offset: CGFloat = 30
-                let ft = w.dimensions.x * 3.28084
-                let label = String(format: "%.2f m · %d′%d″", w.dimensions.x, Int(ft), Int((ft - Float(Int(ft))) * 12))
-                drawText(label, at: CGPoint(x: mid.x + normal.x * offset, y: mid.y + normal.y * offset), font: dimFont, color: UIColor(white: 0.2, alpha: 1))
-            }
+        // Wall lengths.
+        let dimFont = UIFont.monospacedDigitSystemFont(ofSize: 22, weight: .semibold)
+        for w in plan.walls where w.dimensions.x >= 0.4 {
+            let (a, b) = segment(w)
+            let pa = layout.map(a), pb = layout.map(b)
+            let mid = CGPoint(x: (pa.x + pb.x) / 2, y: (pa.y + pb.y) / 2)
+            let len = max(hypot(pb.x - pa.x, pb.y - pa.y), 1)
+            let normal = CGPoint(x: -(pb.y - pa.y) / len, y: (pb.x - pa.x) / len)
+            let ft = w.dimensions.x * 3.28084
+            let label = String(format: "%.2f m · %d′%d″", w.dimensions.x, Int(ft), Int((ft - Float(Int(ft))) * 12))
+            drawText(label, at: CGPoint(x: mid.x + normal.x * 30, y: mid.y + normal.y * 30), font: dimFont, color: UIColor(white: 0.2, alpha: 1))
+        }
 
-            // Title and scale bar.
-            let title = area > 0 ? String(format: "Floor plan · %.1f m² (%.0f ft²)", area, area * 10.7639) : "Floor plan"
-            (title as NSString).draw(at: CGPoint(x: margin, y: 40), withAttributes: [
-                .font: UIFont.systemFont(ofSize: 40, weight: .bold), .foregroundColor: UIColor.black,
-            ])
-            let bar = CGFloat(scale)
-            let y0 = size.height - 60
-            strokeLine(cg, CGPoint(x: margin, y: y0), CGPoint(x: margin + bar, y: y0), width: 6, color: .black)
-            drawText("1 m", at: CGPoint(x: margin + bar / 2, y: y0 - 26), font: dimFont, color: .black)
+        // Room labels.
+        if plan.rooms.count > 1 {
+            let roomFont = UIFont.systemFont(ofSize: 30, weight: .bold)
+            for (i, floors) in plan.rooms.enumerated() {
+                let corners = floors.flatMap { worldCorners($0) }
+                guard !corners.isEmpty else { continue }
+                let c = layout.map(centroid(corners))
+                drawText("Room \(i + 1)", at: CGPoint(x: c.x, y: c.y - 18), font: roomFont, color: UIColor(white: 0.15, alpha: 1))
+                if i < roomAreas.count, roomAreas[i] > 0 {
+                    drawText(Units.area(roomAreas[i]), at: CGPoint(x: c.x, y: c.y + 18), font: dimFont, color: UIColor(white: 0.3, alpha: 1))
+                }
+            }
+        }
+
+        // Title, legend, scale bar.
+        let title = area > 0 ? "Floor plan · \(Units.area(area))" : "Floor plan"
+        (title as NSString).draw(at: CGPoint(x: layout.margin, y: 40), withAttributes: [
+            .font: UIFont.systemFont(ofSize: 42, weight: .bold), .foregroundColor: UIColor.black,
+        ])
+        let y0 = size.height - 60
+        strokeLine(cg, CGPoint(x: layout.margin, y: y0), CGPoint(x: layout.margin + layout.scale, y: y0), width: 6, color: .black)
+        drawText("1 m", at: CGPoint(x: layout.margin + layout.scale / 2, y: y0 - 26), font: dimFont, color: .black)
+        var lx = layout.margin + layout.scale + 60
+        for (name, color) in [("Door", doorColor), ("Window", windowColor)] {
+            strokeLine(cg, CGPoint(x: lx, y: y0), CGPoint(x: lx + 40, y: y0), width: 5, color: color)
+            (name as NSString).draw(at: CGPoint(x: lx + 50, y: y0 - 14), withAttributes: [.font: dimFont, .foregroundColor: UIColor.darkGray])
+            lx += 190
         }
     }
 

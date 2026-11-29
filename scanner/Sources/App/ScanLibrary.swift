@@ -45,17 +45,6 @@ enum ScanKind: String, Codable, CaseIterable, Identifiable {
     }
 }
 
-struct InfoItem: Codable, Hashable {
-    var key: String
-    var value: String
-}
-
-struct ExportItem: Codable, Hashable {
-    var label: String
-    /// File or folder inside the scan folder. Folders are zipped when shared.
-    var path: String
-}
-
 struct ScanRecord: Codable, Identifiable, Hashable {
     var id = UUID()
     var name: String
@@ -68,14 +57,11 @@ struct ScanRecord: Codable, Identifiable, Hashable {
     /// Main 3D file shown in the viewer, relative to the scan folder.
     var model: String?
     var floorPlan: String?
+    var thumbnail: String?
     var info: [InfoItem] = []
     var exports: [ExportItem] = []
-}
-
-struct ScanError: LocalizedError {
-    let message: String
-    init(_ message: String) { self.message = message }
-    var errorDescription: String? { message }
+    /// Processing settings used (Space scans), for re-processing.
+    var options: MeshProcessingOptions?
 }
 
 /// Scans live in Documents/Scans/<name>/ with a scan.json next to the files,
@@ -133,6 +119,8 @@ final class ScanLibrary: ObservableObject {
             scans.insert(scan, at: 0)
         }
     }
+
+    var totalBytes: Int64 { folderBytes(root) }
 
     func delete(_ scan: ScanRecord) {
         try? FileManager.default.removeItem(at: folderURL(scan))

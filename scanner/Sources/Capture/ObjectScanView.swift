@@ -50,14 +50,26 @@ enum PhotogrammetryRunner {
             throw error
         }
         try? FileManager.default.removeItem(at: folder.appendingPathComponent("Checkpoint"))
+        progress(1)
+        let converted = await ScanJobs.convertExports(usdz: output, folder: folder)
         s.status = "ready"
         s.message = nil
         s.model = "model.usdz"
-        s.exports.removeAll { $0.path == "model.usdz" }
-        s.exports.insert(ExportItem(label: "3D model (USDZ, textured)", path: "model.usdz"), at: 0)
+        s.exports = [ExportItem(label: "USDZ (iPhone, Mac, AR Quick Look)", path: "model.usdz", icon: "arkit")]
+            + converted
+            + [ExportItem(label: "Photos for desktop photogrammetry (zip)", path: "Images", icon: "photo.on.rectangle")]
+        if let mesh = try? ModelConverter.load(output) {
+            let (lo, hi) = mesh.bounds
+            let size = hi - lo
+            s.info.removeAll { ["Size (W × H × D)", "Triangles", "Storage"].contains($0.key) }
+            s.info.insert(InfoItem(key: "Size (W × H × D)", value: String(format: "%.1f × %.1f × %.1f cm", size.x * 100, size.y * 100, size.z * 100)), at: 0)
+            s.info.append(InfoItem(key: "Triangles", value: mesh.triangleCount.formatted()))
+        }
         s.info.removeAll { $0.key == "Storage" }
         s.info.append(InfoItem(key: "Storage", value: folderSize(folder)))
+        s.thumbnail = Thumbnailer.make(for: s, folder: folder)
         library.save(s)
+        Haptics.success()
         return s
     }
 }
@@ -179,7 +191,9 @@ struct ObjectScanView: View {
                                   progress: buildProgress)
             }
         }
+        .onDisappear { UIApplication.shared.isIdleTimerDisabled = false }
         .onAppear {
+            UIApplication.shared.isIdleTimerDisabled = true
             guard scan == nil else { return }
             let s = library.create(kind: .object)
             scan = s
@@ -262,7 +276,7 @@ struct ObjectScanView: View {
             InfoItem(key: "Photos", value: "\(count)"),
             InfoItem(key: "Scan passes", value: "\(model.passes)"),
         ]
-        s.exports = [ExportItem(label: "Photos for desktop photogrammetry (zip)", path: "Images")]
+        s.exports = [ExportItem(label: "Photos for desktop photogrammetry (zip)", path: "Images", icon: "photo.on.rectangle")]
         library.save(s)
         scan = s
         // Free the capture session's memory before reconstruction.
