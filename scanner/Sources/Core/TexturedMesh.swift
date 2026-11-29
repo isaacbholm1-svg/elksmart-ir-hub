@@ -343,7 +343,7 @@ enum MeshExporter {
         out.data.reserveCapacity(header.utf8.count + m.positions.count * 27 + m.triangleCount * 13)
         for i in 0..<m.positions.count {
             let p = m.positions[i], n = normals[i]
-            let c = (colors[i] * 255).rounded().clamped(lowerBound: .zero, upperBound: SIMD3(repeating: 255))
+            let c = (colors[i] * 255).rounded(.toNearestOrAwayFromZero).clamped(lowerBound: .zero, upperBound: SIMD3(repeating: 255))
             out.append(p.x); out.append(p.y); out.append(p.z)
             out.append(n.x); out.append(n.y); out.append(n.z)
             out.append(UInt8(c.x)); out.append(UInt8(c.y)); out.append(UInt8(c.z))

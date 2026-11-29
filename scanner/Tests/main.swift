@@ -213,7 +213,7 @@ func colourError(_ url: URL, label: String) {
             }
             if !nearEdge {
                 let expected = trueColor(p) * meanExposure
-                errors.append(simd_reduce_max(abs(tex.sample(uv) - expected)))
+                errors.append(simd_reduce_max(simd_abs(tex.sample(uv) - expected)))
             }
             i += 3
         }

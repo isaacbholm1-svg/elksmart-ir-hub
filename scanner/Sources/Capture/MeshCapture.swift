@@ -3,32 +3,8 @@ import Combine
 import RealityKit
 import SwiftUI
 
-/// Mesh copied out of ARKit's mesh anchors, in world space (metres, y up).
-struct MeshData {
-    var positions: [SIMD3<Float>] = []
-    var normals: [SIMD3<Float>] = []
-    var indices: [UInt32] = []
-    var faceClasses: [UInt8] = []
-}
-
-/// A photo kept for texturing, with its camera pose and the LiDAR depth seen at that moment.
-struct Keyframe {
-    var file: String
-    var transform: simd_float4x4
-    var intrinsics: simd_float3x3
-    var width: Int
-    var height: Int
-    var depth: DepthSnapshot
-    var depthTransform: simd_float4x4
-    /// Intrinsics scaled to the depth map's resolution.
-    var depthIntrinsics: simd_float3x3
-
-    var imageCamera: PinholeCamera { PinholeCamera(transform: transform, intrinsics: intrinsics, width: width, height: height) }
-    var depthCamera: PinholeCamera { PinholeCamera(transform: depthTransform, intrinsics: depthIntrinsics, width: depth.width, height: depth.height) }
-}
-
 /// Runs the LiDAR scan: live mesh, and keyframe photos taken automatically
-/// whenever the phone has moved enough and is held steady.
+/// whenever the phone has moved enough, is held steady and the image is sharp.
 final class MeshCapture: NSObject, ObservableObject, ARSessionDelegate {
     let arView = ARView(frame: .zero, cameraMode: .ar, automaticallyConfigureSession: false)
 
@@ -36,10 +12,18 @@ final class MeshCapture: NSObject, ObservableObject, ARSessionDelegate {
     @Published var keyframeCount = 0
     @Published var triangleCount = 0
     @Published var tooFast = false
+    @Published var blurry = false
+    @Published var centerDistance: Float?
+    @Published var elapsed: TimeInterval = 0
+    @Published var showMesh = true {
+        didSet {
+            if showMesh { arView.debugOptions.insert(.showSceneUnderstanding) } else { arView.debugOptions.remove(.showSceneUnderstanding) }
+        }
+    }
     @Published var stage = ""
     @Published var progress = 0.0
 
-    static let maxKeyframes = 400
+    static let maxKeyframes = 450
 
     private(set) var keyframes: [Keyframe] = []
     private let writer = JPEGWriter()
@@ -52,6 +36,9 @@ final class MeshCapture: NSObject, ObservableObject, ARSessionDelegate {
     private var prevPose: simd_float4x4?
     private var prevTime: TimeInterval = 0
     private var lastStats: TimeInterval = 0
+    private var startTime: TimeInterval?
+    /// Running average of keyframe sharpness, to reject blurry frames.
+    private var sharpAverage: Float = 0
 
     override init() {
         super.init()
@@ -66,7 +53,7 @@ final class MeshCapture: NSObject, ObservableObject, ARSessionDelegate {
 
     func start(datasetFolder: URL, highRes: Bool) {
         self.datasetFolder = datasetFolder
-        try? FileManager.default.createDirectory(at: datasetFolder, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(at: datasetFolder.appendingPathComponent("images"), withIntermediateDirectories: true)
         let config = ARWorldTrackingConfiguration()
         config.sceneReconstruction = ARWorldTrackingConfiguration.supportsSceneReconstruction(.meshWithClassification)
             ? .meshWithClassification : .mesh
@@ -109,6 +96,7 @@ final class MeshCapture: NSObject, ObservableObject, ARSessionDelegate {
     func session(_ session: ARSession, didUpdate frame: ARFrame) {
         let now = frame.timestamp
         let pose = frame.camera.transform
+        if startTime == nil, case .normal = frame.camera.trackingState { startTime = now }
 
         var linear: Float = 0, angular: Float = 0
         if let prev = prevPose, now > prevTime {
@@ -119,43 +107,57 @@ final class MeshCapture: NSObject, ObservableObject, ARSessionDelegate {
         prevPose = pose
         prevTime = now
 
-        if now - lastStats > 0.5 {
+        if now - lastStats > 0.4 {
             lastStats = now
-            let tris = frame.anchors.reduce(0) { sum, anchor in
+            triangleCount = frame.anchors.reduce(0) { sum, anchor in
                 sum + ((anchor as? ARMeshAnchor)?.geometry.faces.count ?? 0)
             }
-            triangleCount = tris
+            if let start = startTime { elapsed = now - start }
+            if let depth = frame.sceneDepth { centerDistance = DepthSnapshot.centerDistance(depth) }
             let tracking = trackingMessage(frame.camera.trackingState)
-            message = tracking.isEmpty
-                ? (keyframes.count >= Self.maxKeyframes ? "Photo limit reached. Tap Finish." : "Scanning. Cover every surface.")
-                : tracking
+            if !tracking.isEmpty {
+                message = tracking
+            } else if keyframes.count >= Self.maxKeyframes {
+                message = "Photo limit reached. Tap Finish."
+            } else if let d = centerDistance, d > 4.5 {
+                message = "Get closer for more detail"
+            } else {
+                message = "Scanning. Cover every surface."
+            }
         }
         tooFast = linear > 0.6 || angular > 1.0
 
         guard accepting, !pendingHighRes, keyframes.count < Self.maxKeyframes,
               case .normal = frame.camera.trackingState,
-              now - lastKeyTime > 0.3,
+              now - lastKeyTime > 0.25,
               linear < 0.45, angular < 0.7,
               let depthData = frame.sceneDepth else { return }
         if let last = lastKeyPose {
             let moved = simd_distance(last.position, pose.position)
             let turned = rotationAngle(last, pose)
-            guard moved > 0.12 || turned > 0.18 else { return }
+            guard moved > 0.1 || turned > 0.16 else { return }
         }
+        // Reject blurry frames (relative to what this scene usually gives).
+        let sharp = YCbCrImage.with(frame.capturedImage) { $0.sharpness() } ?? 0
+        let isBlurry = sharpAverage > 0 && sharp < sharpAverage * 0.55
+        if blurry != isBlurry { blurry = isBlurry }
+        if isBlurry && now - lastKeyTime < 2.5 { return }
+        sharpAverage = sharpAverage == 0 ? sharp : sharpAverage * 0.9 + sharp * 0.1
+
         lastKeyPose = pose
         lastKeyTime = now
-        addKeyframe(frame: frame, depthData: depthData)
+        addKeyframe(frame: frame, depthData: depthData, sharpness: sharp)
     }
 
-    private func addKeyframe(frame: ARFrame, depthData: ARDepthData) {
+    private func addKeyframe(frame: ARFrame, depthData: ARDepthData, sharpness: Float) {
         let depth = DepthSnapshot(depthData)
         let cam = frame.camera
         let w = Int(cam.imageResolution.width), h = Int(cam.imageResolution.height)
         let depthK = scaledIntrinsics(cam.intrinsics, sx: Float(depth.width) / Float(w), sy: Float(depth.height) / Float(h))
-        let name = String(format: "kf_%04d.jpg", keyframes.count)
+        let name = String(format: "images/kf_%04d.jpg", keyframes.count)
         let url = datasetFolder.appendingPathComponent(name)
         var keyframe = Keyframe(file: name, transform: cam.transform, intrinsics: cam.intrinsics, width: w, height: h,
-                                depth: depth, depthTransform: cam.transform, depthIntrinsics: depthK)
+                                depth: depth, depthTransform: cam.transform, depthIntrinsics: depthK, sharpness: sharpness)
 
         if highRes {
             pendingHighRes = true
@@ -175,12 +177,14 @@ final class MeshCapture: NSObject, ObservableObject, ARSessionDelegate {
                     self.keyframes.append(keyframe)
                     self.keyframeCount = self.keyframes.count
                     self.pendingHighRes = false
+                    Haptics.tick()
                 }
             }
         } else {
             writer.write(frame.capturedImage, to: url, quality: 0.92)
             keyframes.append(keyframe)
             keyframeCount = keyframes.count
+            Haptics.tick()
         }
     }
 
@@ -200,8 +204,7 @@ final class MeshCapture: NSObject, ObservableObject, ARSessionDelegate {
             let nptr = normals.buffer.contents()
             for i in 0..<verts.count {
                 let v = vptr.advanced(by: verts.offset + verts.stride * i).assumingMemoryBound(to: Float.self)
-                let world = transform * SIMD4(v[0], v[1], v[2], 1)
-                mesh.positions.append(world.xyz)
+                mesh.positions.append((transform * SIMD4(v[0], v[1], v[2], 1)).xyz)
                 if i < normals.count {
                     let n = nptr.advanced(by: normals.offset + normals.stride * i).assumingMemoryBound(to: Float.self)
                     mesh.normals.append(simd_normalize(rotation * SIMD3(n[0], n[1], n[2])))

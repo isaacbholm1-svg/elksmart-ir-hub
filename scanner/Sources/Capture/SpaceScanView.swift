@@ -2,10 +2,88 @@ import ARKit
 import RealityKit
 import SwiftUI
 
-struct ARViewContainer: UIViewRepresentable {
-    let arView: ARView
-    func makeUIView(context: Context) -> ARView { arView }
-    func updateUIView(_ uiView: ARView, context: Context) {}
+enum RangePreset: String, CaseIterable, Identifiable {
+    case object, room, large
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .object: return "Object"
+        case .room: return "Room"
+        case .large: return "Large"
+        }
+    }
+    var meters: Float {
+        switch self {
+        case .object: return 1.6
+        case .room: return 4.5
+        case .large: return 7
+        }
+    }
+    var hint: String {
+        switch self {
+        case .object: return "Keeps only what you scanned from up close (furniture, statues, cars, people). Background is cut away."
+        case .room: return "Rooms and interiors."
+        case .large: return "Big spaces, facades, outdoors. Far surfaces are less detailed."
+        }
+    }
+}
+
+/// Settings for Space scans, remembered between scans.
+struct SpaceSettingsForm: View {
+    @AppStorage("space.ultra") var ultra = false
+    @AppStorage("space.range") var range = RangePreset.room.rawValue
+    @AppStorage("space.quality") var quality = MeshProcessingOptions.TextureQuality.high.rawValue
+    @AppStorage("space.smooth") var smooth = true
+    @AppStorage("space.floaters") var floaters = true
+    @AppStorage("space.untextured") var untextured = false
+    @AppStorage("space.exposure") var exposure = true
+    var showCaptureOptions = true
+
+    /// The saved options, read straight from UserDefaults (usable outside a view).
+    static func savedOptions() -> MeshProcessingOptions {
+        let d = UserDefaults.standard
+        func bool(_ key: String, _ fallback: Bool) -> Bool { d.object(forKey: key) as? Bool ?? fallback }
+        return MeshProcessingOptions(
+            smooth: bool("space.smooth", true), removeFloaters: bool("space.floaters", true),
+            removeUntextured: bool("space.untextured", false), balanceExposure: bool("space.exposure", true),
+            maxDistance: (RangePreset(rawValue: d.string(forKey: "space.range") ?? "") ?? .room).meters,
+            textureQuality: MeshProcessingOptions.TextureQuality(rawValue: d.string(forKey: "space.quality") ?? "") ?? .high)
+    }
+
+    var body: some View {
+        Section {
+            Picker("What are you scanning?", selection: $range) {
+                ForEach(RangePreset.allCases) { Text($0.title).tag($0.rawValue) }
+            }
+            .pickerStyle(.segmented)
+            Text((RangePreset(rawValue: range) ?? .room).hint).font(.footnote).foregroundStyle(.secondary)
+        } header: {
+            Text("Range")
+        }
+        Section {
+            if showCaptureOptions {
+                Toggle("Ultra-sharp photos (12 MP stills)", isOn: $ultra)
+                    .disabled(!MeshCapture.supportsHighRes)
+            }
+            Picker("Texture resolution", selection: $quality) {
+                ForEach(MeshProcessingOptions.TextureQuality.allCases) { Text($0.title).tag($0.rawValue) }
+            }
+            Toggle("Balance colours between photos", isOn: $exposure)
+        } header: {
+            Text("Colour & texture")
+        } footer: {
+            Text(showCaptureOptions
+                 ? "Ultra-sharp photos give much crisper textures but use more storage, and the preview may stutter. Higher texture resolution makes bigger files."
+                 : "Higher texture resolution makes bigger files.")
+        }
+        Section {
+            Toggle("Smooth surfaces", isOn: $smooth)
+            Toggle("Remove floating bits", isOn: $floaters)
+            Toggle("Remove surfaces no photo saw", isOn: $untextured)
+        } header: {
+            Text("Clean-up")
+        }
+    }
 }
 
 /// LiDAR "space" scan: rooms, buildings, furniture, cars, anything bigger than a shoebox.
@@ -15,10 +93,9 @@ struct SpaceScanView: View {
 
     @StateObject private var capture = MeshCapture()
     @State private var stage = Stage.setup
-    @State private var ultra = false
-    @State private var removeUntextured = false
     @State private var scan: ScanRecord?
     @State private var errorText: String?
+    @AppStorage("space.ultra") private var ultra = false
 
     enum Stage { case setup, scanning, processing }
 
@@ -29,17 +106,22 @@ struct SpaceScanView: View {
                 setup
             case .scanning, .processing:
                 ARViewContainer(arView: capture.arView).ignoresSafeArea()
-                if stage == .scanning { scanningHUD }
+                if stage == .scanning {
+                    DistanceReticle(distance: capture.centerDistance, good: 0.3...4.5)
+                    scanningHUD
+                }
                 if stage == .processing {
-                    ProcessingOverlay(title: "Building textured model", detail: "\(capture.stage)\nKeep the app open.",
+                    ProcessingOverlay(title: "Building your 3D model", detail: "\(capture.stage)\nKeep the app open.",
                                       progress: capture.progress)
                 }
             }
         }
+        .onAppear { UIApplication.shared.isIdleTimerDisabled = true }
+        .onDisappear { UIApplication.shared.isIdleTimerDisabled = false }
         .alert("Scan problem", isPresented: Binding(get: { errorText != nil }, set: { if !$0 { errorText = nil } })) {
             Button("OK") { done(true) }
         } message: {
-            Text(errorText ?? "")
+            Text((errorText ?? "") + "\n\nThe raw scan is kept. You can re-process it from the Library.")
         }
     }
 
@@ -47,28 +129,21 @@ struct SpaceScanView: View {
         NavigationStack {
             Form {
                 Section {
-                    Text("Walk slowly around the space. The mesh appears as you go; photos for the texture are taken automatically whenever you've moved and the phone is steady.")
-                    Text("Stay 0.5–4 m from surfaces and look at everything from a couple of angles, including the floor and ceiling.")
-                        .foregroundStyle(.secondary)
+                    Label("Walk slowly. The mesh appears as you go.", systemImage: "figure.walk")
+                    Label("Photos for colour are taken automatically when the phone is steady and sharp.", systemImage: "camera.aperture")
+                    Label("Look at every surface from 2–3 angles, 0.5–3 m away.", systemImage: "arrow.triangle.2.circlepath")
+                    Label("Good, even light gives the best colours.", systemImage: "sun.max")
                 }
-                Section("Quality") {
-                    Toggle("Ultra textures (high-res stills)", isOn: $ultra)
-                        .disabled(!MeshCapture.supportsHighRes)
-                    Text(MeshCapture.supportsHighRes
-                         ? "Uses full-resolution photos for much sharper textures. Takes more storage and the preview may stutter."
-                         : "This device can't take high-resolution stills during a scan.")
-                        .font(.footnote).foregroundStyle(.secondary)
-                    Toggle("Remove untextured surfaces", isOn: $removeUntextured)
-                    Text("Drops bits of mesh no photo saw clearly (often noise at the edges).")
-                        .font(.footnote).foregroundStyle(.secondary)
-                }
+                .font(.subheadline)
+                SpaceSettingsForm()
                 Section {
                     Button {
                         start()
                     } label: {
-                        Label("Start scanning", systemImage: "record.circle").frame(maxWidth: .infinity)
+                        Label("Start scanning", systemImage: "record.circle").frame(maxWidth: .infinity).padding(.vertical, 6)
                     }
                     .buttonStyle(.borderedProminent)
+                    .listRowBackground(Color.clear)
                 }
             }
             .navigationTitle("Space scan")
@@ -78,25 +153,34 @@ struct SpaceScanView: View {
 
     private var scanningHUD: some View {
         CaptureChrome {
-            HStack {
+            HStack(alignment: .top) {
                 Button("Cancel") { cancel() }
                 Spacer()
-                Text(capture.message).font(.subheadline).multilineTextAlignment(.trailing)
+                VStack(alignment: .trailing, spacing: 2) {
+                    Text(capture.message).font(.subheadline.weight(.medium)).multilineTextAlignment(.trailing)
+                    Text(formatDuration(capture.elapsed)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                }
             }
         } bottom: {
             VStack(spacing: 10) {
                 if capture.tooFast {
-                    Label("Slow down for sharper textures", systemImage: "tortoise.fill").foregroundStyle(.orange)
+                    Label("Slow down for sharper colours", systemImage: "tortoise.fill").foregroundStyle(.orange)
+                } else if capture.blurry {
+                    Label("Hold steady: image is blurry", systemImage: "camera.metering.unknown").foregroundStyle(.orange)
                 }
                 HStack(spacing: 18) {
                     Label("\(capture.keyframeCount)", systemImage: "photo")
                     Label(capture.triangleCount.formatted(), systemImage: "triangle")
+                    Spacer()
+                    Toggle(isOn: $capture.showMesh) { Image(systemName: "square.grid.3x3") }
+                        .toggleStyle(.button)
+                        .accessibilityLabel("Show mesh")
                 }
                 .font(.subheadline.monospacedDigit())
                 Button {
                     finish()
                 } label: {
-                    Text("Finish").frame(maxWidth: .infinity)
+                    Text("Finish & build model").frame(maxWidth: .infinity).padding(.vertical, 4)
                 }
                 .buttonStyle(.borderedProminent)
                 .disabled(capture.keyframeCount < 3)
@@ -118,38 +202,19 @@ struct SpaceScanView: View {
     }
 
     private func finish() {
-        guard var s = scan else { return }
+        guard let s = scan else { return }
         stage = .processing
-        s.status = "processing"
-        library.save(s)
-        let folder = library.folderURL(s)
         let cap = capture
-        let options = MeshProcessingOptions(removeUntextured: removeUntextured)
-        UIApplication.shared.isIdleTimerDisabled = true
+        let options = SpaceSettingsForm.savedOptions()
         Task {
-            let (mesh, keyframes) = await cap.finish()
+            let captured = await cap.finish()
             do {
-                let result = try await Task.detached(priority: .userInitiated) {
-                    try MeshProcessor.run(mesh: mesh, keyframes: keyframes, folder: folder, datasetName: "dataset",
-                                          options: options) { stage, value in
-                        DispatchQueue.main.async {
-                            cap.stage = stage
-                            cap.progress = value
-                        }
-                    }
-                }.value
-                s.status = "ready"
-                s.model = result.model
-                s.exports = result.exports
-                s.info = result.info
-                library.save(s)
-                UIApplication.shared.isIdleTimerDisabled = false
+                _ = try await ScanJobs.processSpace(scan: s, library: library, options: options, captured: captured) { stage, value in
+                    cap.stage = stage
+                    cap.progress = value
+                }
                 done(true)
             } catch {
-                s.status = "failed"
-                s.message = error.localizedDescription
-                library.save(s)
-                UIApplication.shared.isIdleTimerDisabled = false
                 errorText = error.localizedDescription
             }
         }

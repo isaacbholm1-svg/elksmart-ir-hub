@@ -111,7 +111,7 @@ enum PointCloudFile {
         out.data.append(Data(header.utf8))
         for i in 0..<positions.count {
             let p = positions[i]
-            let c = (colors[i] * 255).rounded().clamped(lowerBound: .zero, upperBound: SIMD3(repeating: 255))
+            let c = (colors[i] * 255).rounded(.toNearestOrAwayFromZero).clamped(lowerBound: .zero, upperBound: SIMD3(repeating: 255))
             out.append(p.x); out.append(p.y); out.append(p.z)
             out.append(UInt8(c.x)); out.append(UInt8(c.y)); out.append(UInt8(c.z))
         }
@@ -192,7 +192,7 @@ enum DatasetWriter {
         var i = 0
         while i < points.count {
             let p = points[i]
-            let c = (colors[i] * 255).rounded().clamped(lowerBound: .zero, upperBound: SIMD3(repeating: 255))
+            let c = (colors[i] * 255).rounded(.toNearestOrAwayFromZero).clamped(lowerBound: .zero, upperBound: SIMD3(repeating: 255))
             out.write("\(id) \(p.x) \(p.y) \(p.z) \(Int(c.x)) \(Int(c.y)) \(Int(c.z)) 0\n")
             id += 1
             i += step

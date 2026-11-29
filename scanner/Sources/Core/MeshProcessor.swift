@@ -183,7 +183,7 @@ enum MeshProcessor {
                     let k = candKF[o + j]
                     if k < 0 { break }
                     var same: Float = 0
-                    for n in adjacency.faceNeighbors(t) where label[n] == k { same += 1 }
+                    adjacency.forEachFaceNeighbor(t) { n in if label[n] == k { same += 1 } }
                     let energy = candScore[o + j] / best + 0.4 * same
                     if energy > bestEnergy {
                         bestEnergy = energy
@@ -205,9 +205,11 @@ enum MeshProcessor {
             stack.append(t)
             while let f = stack.popLast() {
                 chart.faces.append(Int32(f))
-                for n in adjacency.faceNeighbors(f) where chartOf[n] < 0 && label[n] == label[t] {
-                    chartOf[n] = id
-                    stack.append(n)
+                adjacency.forEachFaceNeighbor(f) { n in
+                    if chartOf[n] < 0 && label[n] == label[t] {
+                        chartOf[n] = id
+                        stack.append(n)
+                    }
                 }
             }
             charts.append(chart)
@@ -418,9 +420,11 @@ enum MeshProcessor {
             stack.append(t)
             while let f = stack.popLast() {
                 size += 1
-                for n in adjacency.faceNeighbors(f) where comp[n] < 0 {
-                    comp[n] = id
-                    stack.append(n)
+                adjacency.forEachFaceNeighbor(f) { n in
+                    if comp[n] < 0 {
+                        comp[n] = id
+                        stack.append(n)
+                    }
                 }
             }
             sizes.append(size)
@@ -750,14 +754,11 @@ struct Adjacency {
     }
 
     @inline(__always)
-    func faceNeighbors(_ t: Int) -> [Int] {
-        var r: [Int] = []
-        r.reserveCapacity(3)
+    func forEachFaceNeighbor(_ t: Int, _ body: (Int) -> Void) {
         for j in 0..<3 {
             let n = faceNbr[t * 3 + j]
-            if n >= 0 { r.append(Int(n)) }
+            if n >= 0 { body(Int(n)) }
         }
-        return r
     }
 
     @inline(__always)
