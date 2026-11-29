@@ -11,6 +11,7 @@ struct ScannerApp: App {
         WindowGroup {
             RootView()
                 .environmentObject(library)
+                .tint(Color(red: 0.25, green: 0.55, blue: 1.0))
         }
     }
 }
@@ -26,6 +27,9 @@ struct RootView: View {
             LibraryView()
                 .tabItem { Label("Library", systemImage: "square.stack.3d.up") }
                 .tag(1)
+            SettingsView()
+                .tabItem { Label("Settings", systemImage: "gearshape") }
+                .tag(2)
         }
     }
 }
@@ -40,35 +44,46 @@ extension ScanKind {
         case .photos: return ARWorldTrackingConfiguration.isSupported
         }
     }
+
+    var gradient: [Color] {
+        switch self {
+        case .object: return [Color(red: 1.0, green: 0.55, blue: 0.25), Color(red: 0.95, green: 0.3, blue: 0.45)]
+        case .space: return [Color(red: 0.25, green: 0.55, blue: 1.0), Color(red: 0.45, green: 0.3, blue: 0.95)]
+        case .room: return [Color(red: 0.2, green: 0.75, blue: 0.55), Color(red: 0.1, green: 0.55, blue: 0.75)]
+        case .photos: return [Color(red: 0.75, green: 0.35, blue: 0.95), Color(red: 0.95, green: 0.35, blue: 0.7)]
+        }
+    }
+
+    var badge: String {
+        switch self {
+        case .object: return "Best detail"
+        case .space: return "Fast · textured"
+        case .room: return "Floor plans"
+        case .photos: return "Splats · NeRF"
+        }
+    }
 }
 
 struct CaptureHomeView: View {
+    @EnvironmentObject var library: ScanLibrary
     var onSaved: () -> Void
     @State private var active: ScanKind?
 
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(spacing: 14) {
+                VStack(alignment: .leading, spacing: 16) {
+                    header
                     ForEach(ScanKind.allCases) { kind in
                         ModeCard(kind: kind) { active = kind }
                     }
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("Tips for great scans").font(.headline)
-                        Text("• Bright, even light. Avoid harsh shadows and direct sun.")
-                        Text("• Move slowly and steadily. Overlap each view with the last one.")
-                        Text("• Shiny, glass, black or see-through things scan badly. A little matte spray or powder helps.")
-                        Text("• For objects, use a plain surface you can walk all the way around.")
-                    }
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding()
-                    .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 16))
+                    if !library.scans.isEmpty { recent }
+                    tips
                 }
                 .padding()
             }
             .navigationTitle("3D Scanner")
+            .navigationBarTitleDisplayMode(.inline)
         }
         .fullScreenCover(item: $active) { kind in
             let finish: (Bool) -> Void = { saved in
@@ -83,6 +98,46 @@ struct CaptureHomeView: View {
             }
         }
     }
+
+    private var header: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("What do you want to scan?").font(.title2.bold())
+            Text("Everything is processed on your iPhone. Export to USDZ, GLB, OBJ, STL, PLY, floor plans or splat datasets.")
+                .font(.subheadline).foregroundStyle(.secondary)
+        }
+        .padding(.top, 4)
+    }
+
+    private var recent: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Recent").font(.headline)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 10) {
+                    ForEach(library.scans.prefix(8)) { scan in
+                        Button { onSaved() } label: {
+                            ScanCard(scan: scan, folder: library.folderURL(scan)).frame(width: 150)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+        }
+    }
+
+    private var tips: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label("Tips for great scans", systemImage: "lightbulb").font(.headline)
+            Text("• Bright, even light. Avoid harsh shadows and direct sun.")
+            Text("• Move slowly. Overlap each view with the last one.")
+            Text("• Shiny, glass, black or see-through things scan badly.")
+            Text("• Objects: use a plain surface you can walk all the way around.")
+        }
+        .font(.footnote)
+        .foregroundStyle(.secondary)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding()
+        .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 18))
+    }
 }
 
 struct ModeCard: View {
@@ -94,11 +149,20 @@ struct ModeCard: View {
         Button(action: action) {
             HStack(alignment: .top, spacing: 14) {
                 Image(systemName: kind.icon)
-                    .font(.system(size: 28, weight: .semibold))
-                    .frame(width: 48, height: 48)
-                    .background(Color.accentColor.opacity(0.15), in: RoundedRectangle(cornerRadius: 12))
+                    .font(.system(size: 26, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 54, height: 54)
+                    .background(LinearGradient(colors: kind.gradient, startPoint: .topLeading, endPoint: .bottomTrailing),
+                                in: RoundedRectangle(cornerRadius: 14))
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(kind.title).font(.headline)
+                    HStack {
+                        Text(kind.title).font(.headline)
+                        Text(kind.badge)
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 7).padding(.vertical, 2)
+                            .background(kind.gradient[0].opacity(0.18), in: Capsule())
+                            .foregroundStyle(kind.gradient[0])
+                    }
                     Text(kind.summary).font(.subheadline).foregroundStyle(.secondary)
                     Text(available ? kind.requirement : "Not supported on this device. \(kind.requirement)")
                         .font(.caption)
@@ -106,14 +170,15 @@ struct ModeCard: View {
                 }
                 .multilineTextAlignment(.leading)
                 Spacer(minLength: 0)
+                Image(systemName: "chevron.right").foregroundStyle(.tertiary).padding(.top, 4)
             }
             .padding()
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 16))
+            .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 18))
         }
         .buttonStyle(.plain)
         .disabled(!available)
-        .opacity(available ? 1 : 0.6)
+        .opacity(available ? 1 : 0.55)
     }
 }
 
@@ -126,12 +191,12 @@ struct CaptureChrome<Top: View, Bottom: View>: View {
         VStack {
             top
                 .padding(12)
-                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14))
+                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
             Spacer()
             bottom
-                .padding(12)
+                .padding(14)
                 .frame(maxWidth: .infinity)
-                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18))
+                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20))
         }
         .padding()
     }
@@ -157,7 +222,7 @@ struct ProcessingOverlay: View {
             }
             .padding(24)
             .frame(maxWidth: 340)
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 20))
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 22))
         }
     }
 }

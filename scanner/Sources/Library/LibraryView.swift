@@ -1,9 +1,57 @@
-import QuickLook
-import SceneKit
 import SwiftUI
+
+enum LibrarySort: String, CaseIterable, Identifiable {
+    case newest, oldest, name, kind
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .newest: return "Newest first"
+        case .oldest: return "Oldest first"
+        case .name: return "Name"
+        case .kind: return "Type"
+        }
+    }
+}
+
+/// Small in-memory cache so the grid doesn't decode thumbnails on every redraw.
+final class ThumbnailCache {
+    static let shared = ThumbnailCache()
+    private let cache = NSCache<NSString, UIImage>()
+
+    func image(_ url: URL) -> UIImage? {
+        let stamp = (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate)?.timeIntervalSince1970 ?? 0
+        let key = "\(url.path)#\(stamp)" as NSString
+        if let hit = cache.object(forKey: key) { return hit }
+        guard let image = UIImage(contentsOfFile: url.path) else { return nil }
+        cache.setObject(image, forKey: key)
+        return image
+    }
+}
 
 struct LibraryView: View {
     @EnvironmentObject var library: ScanLibrary
+    @State private var search = ""
+    @AppStorage("library.sort") private var sort = LibrarySort.newest.rawValue
+    @State private var filter: ScanKind?
+    @State private var renaming: ScanRecord?
+    @State private var newName = ""
+    @State private var deleting: ScanRecord?
+
+    private var shown: [ScanRecord] {
+        var list = library.scans
+        if let filter { list = list.filter { $0.kind == filter } }
+        let q = search.trimmingCharacters(in: .whitespaces).lowercased()
+        if !q.isEmpty {
+            list = list.filter { $0.name.lowercased().contains(q) || $0.kind.title.lowercased().contains(q) }
+        }
+        switch LibrarySort(rawValue: sort) ?? .newest {
+        case .newest: list.sort { $0.created > $1.created }
+        case .oldest: list.sort { $0.created < $1.created }
+        case .name: list.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        case .kind: list.sort { ($0.kind.title, $1.created) < ($1.kind.title, $0.created) }
+        }
+        return list
+    }
 
     var body: some View {
         NavigationStack {
@@ -11,42 +59,130 @@ struct LibraryView: View {
                 if library.scans.isEmpty {
                     ContentUnavailableView("No scans yet", systemImage: "cube.transparent",
                                            description: Text("Your scans show up here, and in the Files app under On My iPhone → 3D Scanner."))
+                } else if shown.isEmpty {
+                    ContentUnavailableView.search(text: search)
                 } else {
-                    List {
-                        ForEach(library.scans) { scan in
-                            NavigationLink(value: scan.id) { ScanRow(scan: scan) }
+                    ScrollView {
+                        filterBar
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 158), spacing: 12)], spacing: 12) {
+                            ForEach(shown) { scan in
+                                NavigationLink(value: scan.id) {
+                                    ScanCard(scan: scan, folder: library.folderURL(scan))
+                                }
+                                .buttonStyle(.plain)
+                                .contextMenu {
+                                    Button {
+                                        newName = scan.name
+                                        renaming = scan
+                                    } label: { Label("Rename", systemImage: "pencil") }
+                                    Button(role: .destructive) {
+                                        deleting = scan
+                                    } label: { Label("Delete", systemImage: "trash") }
+                                }
+                            }
                         }
-                        .onDelete { offsets in
-                            offsets.map { library.scans[$0] }.forEach(library.delete)
-                        }
+                        .padding(.horizontal)
+                        .padding(.bottom)
                     }
                 }
             }
             .navigationTitle("Library")
             .navigationDestination(for: UUID.self) { id in ScanDetailView(scanID: id) }
+            .searchable(text: $search, prompt: "Search scans")
             .refreshable { library.reload() }
-        }
-    }
-}
-
-struct ScanRow: View {
-    let scan: ScanRecord
-
-    var body: some View {
-        HStack(spacing: 12) {
-            Image(systemName: scan.kind.icon)
-                .font(.title2)
-                .frame(width: 40, height: 40)
-                .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
-            VStack(alignment: .leading, spacing: 2) {
-                Text(scan.name).font(.headline).lineLimit(1)
-                Text("\(scan.kind.title) · \(scan.created.formatted(date: .abbreviated, time: .shortened))")
-                    .font(.caption).foregroundStyle(.secondary)
-                if scan.status != "ready" {
-                    Text(statusText(scan)).font(.caption).foregroundStyle(.orange)
+            .toolbar {
+                Menu {
+                    Picker("Sort", selection: $sort) {
+                        ForEach(LibrarySort.allCases) { Text($0.title).tag($0.rawValue) }
+                    }
+                } label: {
+                    Image(systemName: "arrow.up.arrow.down.circle")
+                }
+            }
+            .alert("Rename scan", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
+                TextField("Name", text: $newName)
+                Button("Save") {
+                    if var s = renaming, !newName.trimmingCharacters(in: .whitespaces).isEmpty {
+                        s.name = newName
+                        library.save(s)
+                    }
+                }
+                Button("Cancel", role: .cancel) {}
+            }
+            .confirmationDialog("Delete \(deleting?.name ?? "scan") and all its files?",
+                                isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }),
+                                titleVisibility: .visible) {
+                Button("Delete", role: .destructive) {
+                    if let d = deleting { library.delete(d) }
                 }
             }
         }
+    }
+
+    private var filterBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                chip("All", icon: "square.grid.2x2", selected: filter == nil) { filter = nil }
+                ForEach(ScanKind.allCases) { kind in
+                    chip(kind.title, icon: kind.icon, selected: filter == kind) { filter = filter == kind ? nil : kind }
+                }
+            }
+            .padding(.horizontal)
+            .padding(.vertical, 6)
+        }
+    }
+
+    private func chip(_ title: String, icon: String, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Label(title, systemImage: icon)
+                .font(.subheadline.weight(.medium))
+                .padding(.horizontal, 12).padding(.vertical, 7)
+                .background(selected ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.thinMaterial), in: Capsule())
+                .foregroundStyle(selected ? Color.white : Color.primary)
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+struct ScanCard: View {
+    let scan: ScanRecord
+    let folder: URL
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ZStack(alignment: .topLeading) {
+                Group {
+                    if let t = scan.thumbnail, let image = ThumbnailCache.shared.image(folder.appendingPathComponent(t)) {
+                        Image(uiImage: image).resizable().scaledToFill()
+                    } else {
+                        ZStack {
+                            LinearGradient(colors: scan.kind.gradient, startPoint: .topLeading, endPoint: .bottomTrailing)
+                            Image(systemName: scan.kind.icon).font(.system(size: 40, weight: .semibold)).foregroundStyle(.white.opacity(0.9))
+                        }
+                    }
+                }
+                .frame(height: 150)
+                .frame(maxWidth: .infinity)
+                .clipped()
+                Image(systemName: scan.kind.icon)
+                    .font(.caption.bold())
+                    .padding(6)
+                    .background(.ultraThinMaterial, in: Circle())
+                    .padding(6)
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 14))
+            Text(scan.name).font(.subheadline.weight(.semibold)).lineLimit(1)
+            HStack(spacing: 4) {
+                if scan.status != "ready" {
+                    Image(systemName: "exclamationmark.circle.fill").foregroundStyle(.orange)
+                    Text(statusText(scan)).foregroundStyle(.orange).lineLimit(1)
+                } else {
+                    Text(scan.created.formatted(date: .abbreviated, time: .shortened)).foregroundStyle(.secondary)
+                }
+            }
+            .font(.caption)
+        }
+        .contentShape(Rectangle())
     }
 }
 
@@ -54,7 +190,7 @@ func statusText(_ scan: ScanRecord) -> String {
     switch scan.status {
     case "capturing": return "Unfinished capture"
     case "processing": return "Processing was interrupted"
-    case "needsModel": return "Photos saved, model not built yet"
+    case "needsModel": return "Photos saved, model not built"
     case "failed": return "Failed: \(scan.message ?? "unknown error")"
     default: return scan.status
     }
@@ -63,179 +199,6 @@ func statusText(_ scan: ScanRecord) -> String {
 struct ShareItem: Identifiable {
     let id = UUID()
     let url: URL
-}
-
-struct ScanDetailView: View {
-    @EnvironmentObject var library: ScanLibrary
-    @Environment(\.dismiss) private var dismiss
-    let scanID: UUID
-
-    @State private var share: ShareItem?
-    @State private var quickLook: URL?
-    @State private var preparing = false
-    @State private var renaming = false
-    @State private var newName = ""
-    @State private var confirmDelete = false
-    @State private var building = false
-    @State private var buildProgress = 0.0
-    @State private var errorText: String?
-
-    private var scan: ScanRecord? { library.scans.first { $0.id == scanID } }
-
-    var body: some View {
-        if let scan {
-            content(scan)
-        } else {
-            ContentUnavailableView("Scan deleted", systemImage: "trash")
-        }
-    }
-
-    private func content(_ scan: ScanRecord) -> some View {
-        let folder = library.folderURL(scan)
-        return VStack(spacing: 0) {
-            if let model = scan.model {
-                ModelViewer(url: folder.appendingPathComponent(model))
-                    .frame(height: 340)
-                    .overlay(alignment: .bottomTrailing) {
-                        Text("Drag to orbit · pinch to zoom")
-                            .font(.caption2).padding(6)
-                            .background(.ultraThinMaterial, in: Capsule())
-                            .padding(8)
-                    }
-            }
-            List {
-                if model3DIsUSDZ(scan) {
-                    Button {
-                        quickLook = folder.appendingPathComponent(scan.model!)
-                    } label: {
-                        Label("View in AR", systemImage: "arkit")
-                    }
-                }
-                if let plan = scan.floorPlan, let image = UIImage(contentsOfFile: folder.appendingPathComponent(plan).path) {
-                    Section("Floor plan") {
-                        Image(uiImage: image).resizable().scaledToFit()
-                            .onTapGesture { quickLook = folder.appendingPathComponent(plan) }
-                    }
-                }
-                if scan.status != "ready" {
-                    Section { Text(statusText(scan)).foregroundStyle(.orange) }
-                }
-                if scan.kind == .object && scan.model == nil {
-                    Section {
-                        if building {
-                            ProgressView(value: buildProgress) { Text("Building model… keep the app open") }
-                        } else {
-                            Button {
-                                build(scan)
-                            } label: {
-                                Label("Build 3D model on this device", systemImage: "cube.fill")
-                            }
-                        }
-                    }
-                }
-                if !scan.info.isEmpty {
-                    Section("Details") {
-                        ForEach(scan.info, id: \.self) { item in
-                            LabeledContent(item.key, value: item.value)
-                        }
-                    }
-                }
-                Section {
-                    ForEach(scan.exports, id: \.self) { item in
-                        Button {
-                            export(item, scan: scan)
-                        } label: {
-                            Label(item.label, systemImage: "square.and.arrow.up")
-                        }
-                        .disabled(preparing)
-                    }
-                    if preparing { ProgressView("Preparing file…") }
-                } header: {
-                    Text("Export")
-                } footer: {
-                    Text("Everything is also in the Files app: On My iPhone → 3D Scanner → Scans → \(scan.folder).")
-                }
-            }
-        }
-        .navigationTitle(scan.name)
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            Menu {
-                Button {
-                    newName = scan.name
-                    renaming = true
-                } label: { Label("Rename", systemImage: "pencil") }
-                Button(role: .destructive) {
-                    confirmDelete = true
-                } label: { Label("Delete", systemImage: "trash") }
-            } label: {
-                Image(systemName: "ellipsis.circle")
-            }
-        }
-        .sheet(item: $share) { item in ShareSheet(items: [item.url]) }
-        .quickLookPreview($quickLook)
-        .alert("Rename scan", isPresented: $renaming) {
-            TextField("Name", text: $newName)
-            Button("Save") {
-                var s = scan
-                s.name = newName.trimmingCharacters(in: .whitespaces).isEmpty ? s.name : newName
-                library.save(s)
-            }
-            Button("Cancel", role: .cancel) {}
-        }
-        .confirmationDialog("Delete this scan and all its files?", isPresented: $confirmDelete, titleVisibility: .visible) {
-            Button("Delete", role: .destructive) {
-                library.delete(scan)
-                dismiss()
-            }
-        }
-        .alert("Problem", isPresented: Binding(get: { errorText != nil }, set: { if !$0 { errorText = nil } })) {
-            Button("OK") {}
-        } message: {
-            Text(errorText ?? "")
-        }
-    }
-
-    private func model3DIsUSDZ(_ scan: ScanRecord) -> Bool {
-        scan.model?.lowercased().hasSuffix(".usdz") ?? false
-    }
-
-    private func export(_ item: ExportItem, scan: ScanRecord) {
-        let url = library.folderURL(scan).appendingPathComponent(item.path)
-        var isDir: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) else {
-            errorText = "That file is missing."
-            return
-        }
-        if !isDir.boolValue {
-            share = ShareItem(url: url)
-            return
-        }
-        preparing = true
-        let name = "\(scan.name) - \(url.lastPathComponent)".replacingOccurrences(of: "/", with: "-")
-        Task.detached {
-            let result = Result { try Zipper.zip(folder: url, named: name) }
-            await MainActor.run {
-                preparing = false
-                switch result {
-                case .success(let zip): share = ShareItem(url: zip)
-                case .failure(let error): errorText = error.localizedDescription
-                }
-            }
-        }
-    }
-
-    private func build(_ scan: ScanRecord) {
-        building = true
-        Task {
-            do {
-                _ = try await PhotogrammetryRunner.buildModel(for: scan, library: library) { buildProgress = $0 }
-            } catch {
-                errorText = error.localizedDescription
-            }
-            building = false
-        }
-    }
 }
 
 struct ShareSheet: UIViewControllerRepresentable {

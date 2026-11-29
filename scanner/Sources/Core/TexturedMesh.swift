@@ -161,7 +161,9 @@ enum MeshExporter {
     }
 
     /// The method proven on CI to keep textures and colours correct (see scanner/Tests).
-    static var preferredUSDZ: [USDZMethod] = [.sceneKitMesh, .modelIO, .sceneKitOBJ]
+    /// CI result: sceneKitMesh keeps textures with correct colours (SceneKit UVs are top-left);
+    /// the flipped variant is wrong, modelIO cannot export USDZ, sceneKitOBJ drops textures.
+    static var preferredUSDZ: [USDZMethod] = [.sceneKitMesh, .sceneKitOBJ]
 
     /// Writes a textured USDZ, trying methods in order until one keeps its textures.
     @discardableResult
