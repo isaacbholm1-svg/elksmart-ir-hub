@@ -1,5 +1,6 @@
 # Builds the 3D Scanner app as an unsigned Scanner3D.ipa on GitHub's free
-# macOS runners. Sign and install it on your iPhone with KSign.
+# macOS runners, and tests the model-building code on a synthetic room.
+# Sign and install the IPA on your iPhone with KSign.
 # Download it from the run's "Artifacts", or from the "scanner-latest" release:
 # https://github.com/<owner>/<repo>/releases/download/scanner-latest/Scanner3D.ipa
 name: Build 3D Scanner app
@@ -19,7 +20,40 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  test:
+    name: Test model processing
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compile Core + tests for macOS
+        working-directory: scanner
+        run: |
+          xcrun swiftc -O -target "$(uname -m)-apple-macos14" \
+            -o "$RUNNER_TEMP/coretest" Sources/Core/*.swift Tests/main.swift
+
+      - name: Run pipeline on a synthetic room
+        run: '"$RUNNER_TEMP/coretest" "$RUNNER_TEMP/scantest"'
+
+      - name: Validate GLB with the Khronos glTF validator
+        run: |
+          cd "$RUNNER_TEMP"
+          npm install --no-audit --no-fund gltf-validator >/dev/null
+          cp "$GITHUB_WORKSPACE/scanner/Tests/validate-glb.js" .
+          node validate-glb.js scantest/model.glb
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: test-output
+          path: |
+            ${{ runner.temp }}/scantest/model.glb
+            ${{ runner.temp }}/scantest/model_obj/
+            ${{ runner.temp }}/scantest/model_colors.ply
+          if-no-files-found: ignore
+
   build:
+    name: Build app
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -33,20 +67,15 @@ jobs:
       - name: Build (unsigned)
         working-directory: scanner
         run: |
-          set -o pipefail
           xcodebuild -project Scanner3D.xcodeproj -scheme Scanner3D \
             -configuration Release -sdk iphoneos \
             -destination 'generic/platform=iOS' \
             -derivedDataPath build \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
-            build 2>&1 | tee build.log | grep -E "error:|warning: .*(deprecated|will be an error)|BUILD (SUCCEEDED|FAILED)" || true
+            build > build.log 2>&1 || true
+          grep -E "error:|BUILD (SUCCEEDED|FAILED)" build.log | sort -u | head -150 || true
           grep -q "BUILD SUCCEEDED" build.log
           test -f build/Build/Products/Release-iphoneos/Scanner3D.app/Scanner3D
-
-      - name: Show compiler errors
-        if: failure()
-        working-directory: scanner
-        run: grep -E -A3 "error:" build.log | head -200 || true
 
       - name: Package Scanner3D.ipa
         working-directory: scanner
@@ -61,12 +90,22 @@ jobs:
           name: Scanner3D-ipa
           path: scanner/Scanner3D.ipa
 
+  release:
+    name: Publish IPA
+    needs: [test, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: Scanner3D-ipa
+
       - name: Publish to the scanner-latest release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           gh release delete scanner-latest --cleanup-tag --yes || true
-          gh release create scanner-latest scanner/Scanner3D.ipa \
+          gh release create scanner-latest Scanner3D.ipa \
             --target "$GITHUB_SHA" --prerelease \
             --title "3D Scanner app (latest build)" \
             --notes "Unsigned IPA built from ${GITHUB_REF_NAME} @ ${GITHUB_SHA::7}. Sign and install it with KSign. Needs iOS 17+; Object, Space and Room modes need a LiDAR iPhone/iPad (Pro models)."
